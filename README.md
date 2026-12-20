@@ -10,7 +10,7 @@ feature works on top of it: `copy`, `sync`, `check`, `mount`,
 It talks [MTProto](https://core.telegram.org/mtproto) as a **user** account
 through [gotd/td](https://github.com/gotd/td). Each message holds up to
 2 GB (4 GB with Premium), not the Bot API's 50 MB. Larger files are split
-into parts automatically.
+into parts automatically. A [bot](#bot-mode) can store the files instead.
 
 Releases follow rclone's version numbers: `rclone-telegram` v1.76.0 is
 rclone v1.76.0 with the `telegram` backend added. See [Versions](#versions).
@@ -283,6 +283,89 @@ account, choose one of these:
 To rename a remote, use `rclone-telegram config` and choose `r) Rename
 remote`. There is no `config rename` command.
 
+## Bot mode
+
+With `mode = bot`, a Telegram bot stores the files in one chat through the
+[Bot API](https://core.telegram.org/bots/api). No user account is logged in,
+so the config holds only the bot's token. Everything under [Usage](#usage)
+works the same way, but buckets are folders of that chat, not channels.
+
+### Bot setup
+
+1. Send `/newbot` to [@BotFather](https://t.me/BotFather) and copy the token.
+2. Choose an **empty** chat for the files, and use it for nothing else:
+   - **Private channel:** add the bot as administrator with the rights to
+     post, edit and delete messages.
+   - **Group:** add the bot as administrator with the rights to pin and delete
+     messages. To use a forum topic, set `bot_thread_id` to its ID.
+   - **Private chat with the bot:** send it `/start`. It cannot delete files
+     older than 48 hours there.
+3. Find the chat ID. Post a message in the chat, then open
+   `https://api.telegram.org/bot<token>/getUpdates` and look for `"chat":{"id":`.
+   IDs of channels and supergroups start with `-100`. In a topic, the message
+   also has a `message_thread_id`.
+4. Create the remote:
+
+   ```sh
+   read -rs BOT_TOKEN    # paste the token: this keeps it out of the shell history
+   rclone-telegram config create tgbot telegram \
+     mode=bot bot_token="$BOT_TOKEN" bot_chat_id=-1001234567890
+   ```
+
+   `rclone-telegram config` works too: answer `y` to the advanced config. It
+   asks for `api_id` and `api_hash` first, which a bot does not use: enter `0`.
+
+On the first upload the bot posts a file captioned `#rclone_index` and pins it.
+**Keep it pinned, and pin nothing else in the chat.** It is the only record of
+what is stored where, and a bot can only find it through the pin.
+
+### Files larger than 20 MB
+
+| Bot API server | Upload | Download |
+| --- | --- | --- |
+| `https://api.telegram.org` (default) | 50 MB | 20 MB |
+| Your own, started with `--local` | 2 GB (2000 MiB) | 2 GB (2000 MiB) |
+
+A file between 20 and 50 MB is stored through the public server, but only a
+local server can download it again.
+
+To raise the limits, run a
+[telegram-bot-api](https://github.com/tdlib/telegram-bot-api) server. It needs
+an `api_id` and `api_hash` from <https://my.telegram.org/apps>:
+
+```sh
+telegram-bot-api --local --api-id=ID --api-hash=HASH --http-ip-address=127.0.0.1
+curl "https://api.telegram.org/bot$BOT_TOKEN/logOut"    # once, to move the bot
+rclone-telegram config update tgbot bot_api_url=http://127.0.0.1:8081
+```
+
+Such a server does not send files over HTTP: it downloads them to its own disk
+and returns the path. Run rclone on the same machine, as a user that can read
+the server's directory. If the server runs in a container, mount its directory
+at the same path on the host, or publish it at `<bot_api_url>/file/bot<token>/`.
+The server keeps the files it downloads, so clear its directory now and then.
+
+Files over 2 GB are rejected. Bot mode does not split files: put a
+[chunker](https://rclone.org/chunker/) remote in front of it.
+
+```sh
+rclone-telegram config create tgbig chunker remote=tgbot:big chunk_size=1900Mi
+```
+
+### Bot mode limitations
+
+- Only one rclone process may write to a chat at a time. Two that write at the
+  same moment can lose each other's changes. Any number may read.
+- Every change uploads the whole index again, though changes made at the same
+  moment share one upload. This gets slow with many thousands of files. On the
+  public server the index stops growing at 20 MB compressed.
+- Telegram limits a bot to about 20 messages per minute in a group. rclone
+  waits when told to.
+- File IDs belong to the bot. A new token for the same bot is fine, but another
+  bot cannot read the files.
+- Remotes that use the same chat share one file tree, even with different
+  `bot_thread_id`s.
+
 ## Usage
 
 The first path segment is the bucket, as with S3: `tg:photos/2024/a.jpg`
@@ -324,6 +407,16 @@ can be up to 100 characters.
 | `flush_interval` | `10s` | How long changes are batched before a new index snapshot |
 | `refresh_interval` | `1m` | How often to pick up changes made by other processes (`0` disables) |
 | `encoding` | standard | Characters to escape in names ([rclone encoding](https://rclone.org/overview/#encoding)) |
+| `mode` | `account` | `account`, or `bot` for [bot mode](#bot-mode) |
+
+[Bot mode](#bot-mode) uses `encoding`, `refresh_interval` and:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `bot_token` | required | Token from @BotFather, stored obscured |
+| `bot_chat_id` | required | Chat that holds the files: a numeric ID, or the `@username` of a public group or channel |
+| `bot_thread_id` | none | Forum topic new files are posted in |
+| `bot_api_url` | `https://api.telegram.org` | Bot API server. A local one [raises the limits](#files-larger-than-20-mb) |
 
 Each can also be set as a flag (`--telegram-chunk-size 1Gi`) or an
 environment variable (`RCLONE_TELEGRAM_CHUNK_SIZE`).
@@ -337,6 +430,10 @@ the account: messages, contacts, everything. Treat it like a password:
 - Never commit or share `rclone.conf`.
 - To revoke access, open Telegram, go to Settings, then Devices, and
   terminate the session.
+
+In bot mode it holds the bot token instead, which gives access to everything
+the bot can see. rclone only obscures it, which is not encryption. To revoke
+it, send `/revoke` to @BotFather.
 
 ## How data is stored
 
@@ -371,6 +468,12 @@ Each bucket channel holds:
 - **Reads.** Byte-range reads use aligned 1 MiB blocks, so `mount` and S3
   range requests work.
 
+In [bot mode](#bot-mode) there is no log, because a bot cannot read a chat's
+history. One pinned document, `rclone-index.json.gz`, holds the bucket list,
+the index of every bucket, and the message ID and file ID of every file. It is
+edited in place before a change is reported as done. Files are plain documents
+without a caption, and empty files only exist in the index.
+
 ## Maintenance
 
 ```sh
@@ -384,6 +487,9 @@ rclone-telegram backend rebuild tg:    # the same for every bucket
 on other machines are not affected. `backend cleanup` does the same and
 prints a count per bucket.
 
+In bot mode, `cleanup` retries deletions that failed, and `rebuild` only reads
+the pinned index again.
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -395,6 +501,9 @@ prints a count per bucket.
 | `path too long to store` | Shorten the path: it must fit in a 1024-character caption |
 | `PHONE_CODE_EXPIRED` / `PHONE_CODE_INVALID` | Run `config` again and enter the newest code quickly |
 | `unknown command "mount"` | Your build has no mount support. See the table under [Install](#install). |
+| `the index is no longer pinned` (bot mode) | Pin the newest message captioned `#rclone_index` again |
+| `is not the rclone index` (bot mode) | Unpin the other message |
+| `a local Bot API server does not serve files itself` | See [Files larger than 20 MB](#files-larger-than-20-mb) |
 | Need details | Add `-vv` to any command |
 
 ## Limitations

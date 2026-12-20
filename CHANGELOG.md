@@ -13,6 +13,8 @@ listed here; see rclone's [changelog](https://rclone.org/changelog/).
 
 - QR code login, for accounts that never receive login codes: choose `qr`
   during `config`, or set `login_method = qr`.
+- Bot mode: set `mode = bot` to store files in one chat through a Telegram
+  bot instead of a user account. See [Bot mode](README.md#bot-mode).
 
 ## [1.76.0] - 2026-11-15
 
