@@ -68,6 +68,17 @@ path, every bucket is cleaned.
 			Required:  true,
 			Sensitive: true,
 		}, {
+			Name: "login_method",
+			Help: "How to log in during rclone config.\n\n\"phone\" asks for a login code sent by Telegram; \"qr\" shows a QR code to scan with an already logged-in Telegram app. Leave empty to choose during config. QR login exists for accounts that never receive login codes.",
+			Examples: []fs.OptionExample{{
+				Value: "phone",
+				Help:  "Phone number + login code",
+			}, {
+				Value: "qr",
+				Help:  "QR code scanned with the Telegram app",
+			}},
+			Advanced: true,
+		}, {
 			Name:     "channel_title",
 			Help:     "Title of the private channel that lists the buckets.\n\nEach bucket is a channel titled <channel_title>/<bucket>.",
 			Default:  "rclone",
@@ -137,6 +148,7 @@ path, every bucket is cleaned.
 type Options struct {
 	APIID             int                  `config:"api_id"`
 	APIHash           string               `config:"api_hash"`
+	LoginMethod       string               `config:"login_method"`
 	ChannelTitle      string               `config:"channel_title"`
 	ChunkSize         fs.SizeSuffix        `config:"chunk_size"`
 	UploadConcurrency int                  `config:"upload_concurrency"`
@@ -147,7 +159,8 @@ type Options struct {
 	ChannelAccessHash int64                `config:"channel_access_hash"`
 }
 
-// configure runs the interactive login: phone, code, then optional 2FA.
+// configure runs the interactive login: phone and code, or QR code, then
+// optional 2FA.
 func configure(ctx context.Context, name string, m configmap.Mapper, in fs.ConfigIn) (*fs.ConfigOut, error) {
 	opt := new(Options)
 	if err := configstruct.Set(m, opt); err != nil {
@@ -162,6 +175,18 @@ func configure(ctx context.Context, name string, m configmap.Mapper, in fs.Confi
 		return fn(client.Auth(), client.API())
 	}
 
+	// loginRoute starts the given login method, or asks for one.
+	loginRoute := func(method string) (*fs.ConfigOut, error) {
+		switch method {
+		case "qr":
+			return fs.ConfigGoto("qr_wait")
+		case "phone":
+			return fs.ConfigGoto("phone")
+		default:
+			return fs.ConfigGoto("method")
+		}
+	}
+
 	switch in.State {
 	case "":
 		if v, _ := m.Get("session"); v != "" {
@@ -171,16 +196,44 @@ func configure(ctx context.Context, name string, m configmap.Mapper, in fs.Confi
 					return fs.ConfigConfirm("relogin", false, "config_relogin", "Already logged in. Log in again?")
 				}
 				m.Set("session", "")
-				return fs.ConfigGoto("phone")
+				return loginRoute(opt.LoginMethod)
 			})
 		}
-		return fs.ConfigGoto("phone")
+		return loginRoute(opt.LoginMethod)
 	case "relogin":
 		if in.Result != "true" {
 			return nil, nil
 		}
 		m.Set("session", "")
-		return fs.ConfigGoto("phone")
+		return loginRoute(opt.LoginMethod)
+	case "method":
+		return fs.ConfigChooseExclusiveFixed("method_done", "config_login_method", "How do you want to log in?", []fs.OptionExample{{
+			Value: "phone",
+			Help:  "Phone number + login code sent by Telegram",
+		}, {
+			Value: "qr",
+			Help:  "QR code scanned with an already logged-in Telegram app (for accounts that never receive login codes)",
+		}})
+	case "method_done":
+		// Not saved: a method that just failed must not become the default.
+		return loginRoute(in.Result)
+	case "qr_wait":
+		client, err := connect(ctx, opt, m)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = client.Close() }()
+		if err := runWebLogin(ctx, client, opt); err != nil {
+			if errors.Is(err, auth.ErrPasswordAuthNeeded) {
+				// From here on it is the same as after a login code.
+				return fs.ConfigPassword("password_done", "config_password", "Two-step verification password.")
+			}
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			return fs.ConfigError("method", fmt.Sprintf("QR login failed: %v", err))
+		}
+		return finishLogin(ctx, client.API(), opt, m)
 	case "phone":
 		return fs.ConfigInput("phone_done", "config_phone", "Phone number in international format, e.g. +33612345678.")
 	case "phone_done":
