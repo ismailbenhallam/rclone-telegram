@@ -58,6 +58,9 @@ func (c *conn) drop() {
 
 // load reads the newest snapshot then catches up with the channel.
 func (c *conn) load(ctx context.Context) error {
+	if _, ok := c.st.(indexStore); ok {
+		return c.sync(ctx)
+	}
 	hint := c.r.indexHint(c.ref)
 	idx := newIndex()
 	id, data, err := c.st.latestIndex(ctx, hint)
@@ -90,6 +93,16 @@ func decodeIndex(data []byte) (*index, error) {
 func (c *conn) sync(ctx context.Context) error {
 	c.logMu.Lock()
 	defer c.logMu.Unlock()
+	if s, ok := c.st.(indexStore); ok {
+		x, err := s.currentIndex(ctx)
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.base, c.live, c.lastSync = x, x.clone(), time.Now()
+		return nil
+	}
 	c.mu.Lock()
 	from := c.base.LastMsgID
 	c.mu.Unlock()
@@ -271,6 +284,9 @@ func (c *conn) markDirtyLocked() {
 	if c.dropped {
 		return
 	}
+	if _, ok := c.st.(indexStore); ok {
+		return
+	}
 	c.dirty = true
 	if c.timer == nil {
 		c.timer = time.AfterFunc(time.Duration(c.opt.FlushInterval), func() {
@@ -345,12 +361,15 @@ func (c *conn) retryLater() {
 	c.markDirtyLocked()
 }
 
-// rebuild replays the whole channel from the first message.
+// rebuild replays the whole channel from the first message. An indexStore
+// has nothing to replay: its saved index is read again.
 func (c *conn) rebuild(ctx context.Context) (int, error) {
-	c.mu.Lock()
-	c.base = newIndex()
-	c.dirty = true
-	c.mu.Unlock()
+	if _, ok := c.st.(indexStore); !ok {
+		c.mu.Lock()
+		c.base = newIndex()
+		c.dirty = true
+		c.mu.Unlock()
+	}
 	if err := c.sync(ctx); err != nil {
 		return 0, err
 	}
@@ -369,6 +388,9 @@ const orphanAge = 24 * time.Hour
 // cleanup deletes data messages no file refers to (failed or replaced
 // uploads) and stale index snapshots.
 func (c *conn) cleanup(ctx context.Context) (int, error) {
+	if s, ok := c.st.(indexStore); ok {
+		return s.cleanup(ctx)
+	}
 	if err := c.sync(ctx); err != nil {
 		return 0, err
 	}

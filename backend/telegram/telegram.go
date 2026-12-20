@@ -1,6 +1,7 @@
 // Package telegram provides an rclone backend that stores files as
 // documents in private Telegram channels owned by a user account, one
-// channel per bucket.
+// channel per bucket. In bot mode, a bot stores them in a single chat
+// instead.
 package telegram
 
 import (
@@ -140,6 +141,37 @@ path, every bucket is cleaned.
 			Hide:      fs.OptionHideBoth,
 			Advanced:  true,
 			Sensitive: true,
+		}, {
+			Name:    "mode",
+			Help:    "How to store files.\n\nThe bot_* options are only used in bot mode. The login, channel_*, chunk_size, upload_concurrency and flush_interval options are only used in account mode.",
+			Default: modeAccount,
+			Examples: []fs.OptionExample{{
+				Value: modeAccount,
+				Help:  "In private channels of a user account (MTProto)",
+			}, {
+				Value: modeBot,
+				Help:  "In one chat, through a Telegram bot (Bot API)",
+			}},
+			Advanced: true,
+		}, {
+			Name:       "bot_token",
+			Help:       "Bot token from @BotFather (bot mode).",
+			IsPassword: true,
+			Advanced:   true,
+		}, {
+			Name:     "bot_api_url",
+			Help:     "Address of the Bot API server (bot mode).\n\nThe public server accepts uploads of up to 50 MB and downloads of up to 20 MB. Point this at your own telegram-bot-api server started with --local (e.g. http://127.0.0.1:8081) to raise both to 2 GB.",
+			Default:  publicBotAPI,
+			Advanced: true,
+		}, {
+			Name:     "bot_chat_id",
+			Help:     "Chat, group or channel the bot stores files in (bot mode).\n\nA numeric ID such as -1001234567890, or the @username of a public group or channel.",
+			Advanced: true,
+		}, {
+			Name:     "bot_thread_id",
+			Help:     "Forum topic new files are posted in (bot mode, optional).\n\nThis is the message_thread_id of the topic. Topics do not separate files: a chat has one file tree.",
+			Default:  int64(0),
+			Advanced: true,
 		}},
 	})
 }
@@ -157,6 +189,11 @@ type Options struct {
 	Enc               encoder.MultiEncoder `config:"encoding"`
 	ChannelID         int64                `config:"channel_id"`
 	ChannelAccessHash int64                `config:"channel_access_hash"`
+	Mode              string               `config:"mode"`
+	BotToken          string               `config:"bot_token"`
+	BotAPIURL         string               `config:"bot_api_url"`
+	BotChatID         string               `config:"bot_chat_id"`
+	BotThreadID       int64                `config:"bot_thread_id"`
 }
 
 // configure runs the interactive login: phone and code, or QR code, then
@@ -164,6 +201,15 @@ type Options struct {
 func configure(ctx context.Context, name string, m configmap.Mapper, in fs.ConfigIn) (*fs.ConfigOut, error) {
 	opt := new(Options)
 	if err := configstruct.Set(m, opt); err != nil {
+		return nil, err
+	}
+	bot, err := opt.botMode()
+	if err != nil {
+		return nil, err
+	}
+	if bot {
+		// Nothing to log in to: the token is all a bot needs.
+		_, err := parseBotConfig(opt)
 		return nil, err
 	}
 	withClient := func(fn func(c *auth.Client, api *tg.Client) (*fs.ConfigOut, error)) (*fs.ConfigOut, error) {

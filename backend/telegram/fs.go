@@ -34,6 +34,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err := configstruct.Set(m, opt); err != nil {
 		return nil, err
 	}
+	if _, err := opt.botMode(); err != nil {
+		return nil, err
+	}
 	if err := checkChunkSize(opt.ChunkSize); err != nil {
 		return nil, err
 	}
