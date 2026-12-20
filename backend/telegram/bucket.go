@@ -106,7 +106,16 @@ func getRemote(ctx context.Context, name string, opt *Options, m configmap.Mappe
 	if r, ok := remotes[name]; ok {
 		return r, nil
 	}
-	acct, err := newAccount(ctx, name, opt, m)
+	var acct account
+	bot, err := opt.botMode()
+	if err != nil {
+		return nil, err
+	}
+	if bot {
+		acct, err = newBotAccount(ctx, opt, m)
+	} else {
+		acct, err = newAccount(ctx, name, opt, m)
+	}
 	if err != nil {
 		return nil, err
 	}
