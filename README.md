@@ -236,6 +236,7 @@ Remotes of type `telegram` then stop working, with
    - Storage: `telegram`.
    - Enter `api_id` and `api_hash`.
    - Advanced config: `n`.
+   - How to log in: `phone`, or `qr` (see [QR code login](#qr-code-login)).
    - Phone number in international format, e.g. `+33612345678`.
    - The login code Telegram sends **inside the Telegram app**.
    - Your two-step verification password, if you set one.
@@ -247,6 +248,24 @@ The login must run in an interactive terminal. To use the remote on a
 server, configure it on a machine where you can type, then copy the remote
 section of `rclone.conf` across (`rclone-telegram config file` shows where
 the file is).
+
+### QR code login
+
+Telegram never delivers login codes to some accounts (seen with some Russian
+numbers). Choose `qr` to approve the login from a Telegram app that is already
+logged in instead. Set `login_method = qr` (or `phone`) to skip the question.
+
+`rclone-telegram config` then shows a QR code and the address of a login page,
+on port 8899 if it is free. Scan the code in the terminal or on the page with
+Telegram: Settings > Devices > Link Device. A scan is noticed within 30 seconds,
+or at once with the **I scanned it** button on the page. The page also asks for
+the two-step verification password if you set one, and offers the phone number
+login. Without an open page the password is asked in the terminal.
+
+To open the page on another device, replace `127.0.0.1` in the address with the
+address of the machine running rclone. Do not share the link, as it gives access
+to the login, and only use it over a network you trust: the connection is not
+encrypted. The page is gone once you are logged in, or after 10 minutes.
 
 ### Switching to another Telegram account
 

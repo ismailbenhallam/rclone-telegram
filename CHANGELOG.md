@@ -9,6 +9,11 @@ listed here; see rclone's [changelog](https://rclone.org/changelog/).
 
 ## [Unreleased]
 
+### Added
+
+- QR code login, for accounts that never receive login codes: choose `qr`
+  during `config`, or set `login_method = qr`.
+
 ## [1.76.0] - 2026-11-15
 
 First release, built on rclone v1.76.0.
