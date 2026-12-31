@@ -299,7 +299,7 @@ func sentID(u tg.UpdatesClass, rid int64) (int, error) {
 }
 
 func (s *tgStore) upload(ctx context.Context, name string, r io.Reader, size int64) (any, error) {
-	up := uploader.NewUploader(s.api).WithThreads(s.threads)
+	up := s.client.Uploader().WithThreads(s.threads)
 	file, err := up.Upload(ctx, uploader.NewUpload(name, r, size))
 	if err != nil {
 		return nil, fmt.Errorf("telegram: upload: %w", err)
