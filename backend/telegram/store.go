@@ -71,3 +71,14 @@ type store interface {
 	// It returns id 0 if there is none.
 	latestIndex(ctx context.Context, hintID int) (id int, data []byte, err error)
 }
+
+// indexStore is a store that maintains the index itself, because its
+// messages cannot be read back. Its changes are saved as they are made, so
+// there is no log to replay and no snapshot to flush.
+type indexStore interface {
+	store
+	// currentIndex returns a copy of the saved index.
+	currentIndex(ctx context.Context) (*index, error)
+	// cleanup deletes messages no file refers to.
+	cleanup(ctx context.Context) (int, error)
+}

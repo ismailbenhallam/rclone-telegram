@@ -1,6 +1,7 @@
 // Package telegram provides an rclone backend that stores files as
 // documents in private Telegram channels owned by a user account, one
-// channel per bucket.
+// channel per bucket. In bot mode, a bot stores them in a single chat
+// instead.
 package telegram
 
 import (
@@ -68,6 +69,17 @@ path, every bucket is cleaned.
 			Required:  true,
 			Sensitive: true,
 		}, {
+			Name: "login_method",
+			Help: "How to log in during rclone config.\n\n\"phone\" asks for a login code sent by Telegram; \"qr\" shows a QR code to scan with an already logged-in Telegram app. Leave empty to choose during config. QR login exists for accounts that never receive login codes.",
+			Examples: []fs.OptionExample{{
+				Value: "phone",
+				Help:  "Phone number + login code",
+			}, {
+				Value: "qr",
+				Help:  "QR code scanned with the Telegram app",
+			}},
+			Advanced: true,
+		}, {
 			Name:     "channel_title",
 			Help:     "Title of the private channel that lists the buckets.\n\nEach bucket is a channel titled <channel_title>/<bucket>.",
 			Default:  "rclone",
@@ -129,6 +141,37 @@ path, every bucket is cleaned.
 			Hide:      fs.OptionHideBoth,
 			Advanced:  true,
 			Sensitive: true,
+		}, {
+			Name:    "mode",
+			Help:    "How to store files.\n\nThe bot_* options are only used in bot mode. The login, channel_*, chunk_size, upload_concurrency and flush_interval options are only used in account mode.",
+			Default: modeAccount,
+			Examples: []fs.OptionExample{{
+				Value: modeAccount,
+				Help:  "In private channels of a user account (MTProto)",
+			}, {
+				Value: modeBot,
+				Help:  "In one chat, through a Telegram bot (Bot API)",
+			}},
+			Advanced: true,
+		}, {
+			Name:       "bot_token",
+			Help:       "Bot token from @BotFather (bot mode).",
+			IsPassword: true,
+			Advanced:   true,
+		}, {
+			Name:     "bot_api_url",
+			Help:     "Address of the Bot API server (bot mode).\n\nThe public server accepts uploads of up to 50 MB and downloads of up to 20 MB. Point this at your own telegram-bot-api server started with --local (e.g. http://127.0.0.1:8081) to raise both to 2 GB.",
+			Default:  publicBotAPI,
+			Advanced: true,
+		}, {
+			Name:     "bot_chat_id",
+			Help:     "Chat, group or channel the bot stores files in (bot mode).\n\nA numeric ID such as -1001234567890, or the @username of a public group or channel.",
+			Advanced: true,
+		}, {
+			Name:     "bot_thread_id",
+			Help:     "Forum topic new files are posted in (bot mode, optional).\n\nThis is the message_thread_id of the topic. Topics do not separate files: a chat has one file tree.",
+			Default:  int64(0),
+			Advanced: true,
 		}},
 	})
 }
@@ -137,6 +180,7 @@ path, every bucket is cleaned.
 type Options struct {
 	APIID             int                  `config:"api_id"`
 	APIHash           string               `config:"api_hash"`
+	LoginMethod       string               `config:"login_method"`
 	ChannelTitle      string               `config:"channel_title"`
 	ChunkSize         fs.SizeSuffix        `config:"chunk_size"`
 	UploadConcurrency int                  `config:"upload_concurrency"`
@@ -145,12 +189,27 @@ type Options struct {
 	Enc               encoder.MultiEncoder `config:"encoding"`
 	ChannelID         int64                `config:"channel_id"`
 	ChannelAccessHash int64                `config:"channel_access_hash"`
+	Mode              string               `config:"mode"`
+	BotToken          string               `config:"bot_token"`
+	BotAPIURL         string               `config:"bot_api_url"`
+	BotChatID         string               `config:"bot_chat_id"`
+	BotThreadID       int64                `config:"bot_thread_id"`
 }
 
-// configure runs the interactive login: phone, code, then optional 2FA.
+// configure runs the interactive login: phone and code, or QR code, then
+// optional 2FA.
 func configure(ctx context.Context, name string, m configmap.Mapper, in fs.ConfigIn) (*fs.ConfigOut, error) {
 	opt := new(Options)
 	if err := configstruct.Set(m, opt); err != nil {
+		return nil, err
+	}
+	bot, err := opt.botMode()
+	if err != nil {
+		return nil, err
+	}
+	if bot {
+		// Nothing to log in to: the token is all a bot needs.
+		_, err := parseBotConfig(opt)
 		return nil, err
 	}
 	withClient := func(fn func(c *auth.Client, api *tg.Client) (*fs.ConfigOut, error)) (*fs.ConfigOut, error) {
@@ -162,6 +221,18 @@ func configure(ctx context.Context, name string, m configmap.Mapper, in fs.Confi
 		return fn(client.Auth(), client.API())
 	}
 
+	// loginRoute starts the given login method, or asks for one.
+	loginRoute := func(method string) (*fs.ConfigOut, error) {
+		switch method {
+		case "qr":
+			return fs.ConfigGoto("qr_wait")
+		case "phone":
+			return fs.ConfigGoto("phone")
+		default:
+			return fs.ConfigGoto("method")
+		}
+	}
+
 	switch in.State {
 	case "":
 		if v, _ := m.Get("session"); v != "" {
@@ -171,16 +242,44 @@ func configure(ctx context.Context, name string, m configmap.Mapper, in fs.Confi
 					return fs.ConfigConfirm("relogin", false, "config_relogin", "Already logged in. Log in again?")
 				}
 				m.Set("session", "")
-				return fs.ConfigGoto("phone")
+				return loginRoute(opt.LoginMethod)
 			})
 		}
-		return fs.ConfigGoto("phone")
+		return loginRoute(opt.LoginMethod)
 	case "relogin":
 		if in.Result != "true" {
 			return nil, nil
 		}
 		m.Set("session", "")
-		return fs.ConfigGoto("phone")
+		return loginRoute(opt.LoginMethod)
+	case "method":
+		return fs.ConfigChooseExclusiveFixed("method_done", "config_login_method", "How do you want to log in?", []fs.OptionExample{{
+			Value: "phone",
+			Help:  "Phone number + login code sent by Telegram",
+		}, {
+			Value: "qr",
+			Help:  "QR code scanned with an already logged-in Telegram app (for accounts that never receive login codes)",
+		}})
+	case "method_done":
+		// Not saved: a method that just failed must not become the default.
+		return loginRoute(in.Result)
+	case "qr_wait":
+		client, err := connect(ctx, opt, m)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = client.Close() }()
+		if err := runWebLogin(ctx, client, opt); err != nil {
+			if errors.Is(err, auth.ErrPasswordAuthNeeded) {
+				// From here on it is the same as after a login code.
+				return fs.ConfigPassword("password_done", "config_password", "Two-step verification password.")
+			}
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			return fs.ConfigError("method", fmt.Sprintf("QR login failed: %v", err))
+		}
+		return finishLogin(ctx, client.API(), opt, m)
 	case "phone":
 		return fs.ConfigInput("phone_done", "config_phone", "Phone number in international format, e.g. +33612345678.")
 	case "phone_done":

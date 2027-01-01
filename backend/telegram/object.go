@@ -140,6 +140,11 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	modTime := src.ModTime(ctx).UnixNano()
 	fileID := randomHex()
 	chunk := int64(f.opt.ChunkSize)
+	bot := f.opt.Mode == modeBot
+	if bot {
+		// Files are never split: the store rejects one that is too large.
+		chunk = botMaxFile + 1
+	}
 	size := src.Size()
 
 	h := md5.New()
@@ -184,7 +189,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		}
 		cr := &countingReader{r: io.LimitReader(br, chunk)}
 		name := path.Base(full)
-		if size < 0 || size > chunk {
+		if !bot && (size < 0 || size > chunk) {
 			name = fmt.Sprintf("%s.part%03d", name, i)
 		}
 		file, err := c.st.upload(ctx, name, cr, partLen)
@@ -320,7 +325,14 @@ func (r *reader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (r *reader) Close() error { return nil }
+func (r *reader) Close() error {
+	for _, p := range r.parts {
+		if c, ok := p.ref.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+	return nil
+}
 
 // Check interfaces.
 var _ fs.Object = (*Object)(nil)
